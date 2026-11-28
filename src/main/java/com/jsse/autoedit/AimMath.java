@@ -24,6 +24,26 @@ final class AimMath {
         return pitch;
     }
 
+    /** Combined yaw/pitch angular distance between two rotations, taking the short way round for yaw. */
+    static float angularDistance(float yaw, float pitch, float targetYaw, float targetPitch) {
+        float dYaw = wrapDegrees(targetYaw - yaw);
+        float dPitch = targetPitch - pitch;
+        return (float) Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+    }
+
+    /**
+     * One step from (yaw, pitch) toward the target, moving at most maxStep degrees in combined angular
+     * distance. Returns exactly the target once it is within one step. maxStep must be positive.
+     */
+    static float[] stepToward(float yaw, float pitch, float targetYaw, float targetPitch, float maxStep) {
+        float dYaw = wrapDegrees(targetYaw - yaw);
+        float dPitch = targetPitch - pitch;
+        float distance = (float) Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+        if (distance <= maxStep) return new float[] {targetYaw, targetPitch};
+        float scale = maxStep / distance;
+        return new float[] {yaw + dYaw * scale, pitch + dPitch * scale};
+    }
+
     /** Unit look vector {x, y, z} for the given rotation. */
     static double[] lookVector(float yaw, float pitch) {
         double yawRad = Math.toRadians(yaw);
