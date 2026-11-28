@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -36,11 +36,15 @@ jobs:
       - name: Build
         run: ./gradlew build --stacktrace
 
-      - name: Upload mod jar
-        uses: actions/upload-artifact@v7
-        with:
-          name: autoedit
-          path: |
-            build/libs/*.jar
-            !build/libs/*-sources.jar
-          if-no-files-found: error
+      # build/ is in .gitignore, so it has to be force-added. --all also records deleted files.
+      - name: Commit build output to the repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f --all build
+          if git diff --cached --quiet; then
+            echo "No changes in build/ to commit."
+          else
+            git commit -m "Build output from workflow run ${{ github.run_number }}"
+            git push
+          fi
