@@ -1,17 +1,27 @@
-name: Build
+name: Gradle
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: 'What to run'
+        required: true
+        default: build
+        type: choice
+        options:
+          - build
+          - clean
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: gradle-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
+    if: ${{ inputs.action == 'build' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -32,7 +42,6 @@ jobs:
       - name: Make wrapper executable
         run: chmod +x gradlew
 
-      # Ornithe 1.8.9, Feather mappings, Java 25 are all configured in build.gradle / gradle.properties.
       - name: Build
         run: ./gradlew build --stacktrace
 
@@ -46,5 +55,43 @@ jobs:
             echo "No changes in build/ to commit."
           else
             git commit -m "Build output from workflow run ${{ github.run_number }}"
+            git push
+          fi
+
+  clean:
+    if: ${{ inputs.action == 'clean' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Make wrapper executable
+        run: chmod +x gradlew
+
+      - name: Clean
+        run: ./gradlew clean --stacktrace
+
+      # build/ is committed by the build job, so the deletion has to be committed too.
+      # --ignore-unmatch keeps this from failing if build/ isn't tracked.
+      - name: Commit removal of build/ to the repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -r -q --cached --ignore-unmatch build
+          if git diff --cached --quiet; then
+            echo "Nothing to clean in the repo."
+          else
+            git commit -m "Clean build output (workflow run ${{ github.run_number }})"
             git push
           fi
