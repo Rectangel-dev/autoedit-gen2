@@ -39,4 +39,6 @@ Armor stands are never targeted.
 ./gradlew build
 ```
 
+You can also use the workflow.
+
 The mod jar is `build/libs/autoedit-<version>+mc1.8.9.jar`.
