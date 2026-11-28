@@ -5,7 +5,7 @@
   "name": "AutoEdit",
   "description": "Blockfight auto-edit macro.",
   "authors": ["jsse"],
-  "license": "GPL3.0",
+  "license": "GPL-3.0",
   "environment": "client",
   "entrypoints": {
     "client": ["com.jsse.autoedit.AutoEditMod"]
