@@ -4,8 +4,8 @@
   "version": "${version}",
   "name": "AutoEdit",
   "description": "Blockfight auto-edit macro.",
-  "authors": ["Nyx"],
-  "license": "MIT",
+  "authors": ["jsse"],
+  "license": "GPL3.0",
   "environment": "client",
   "entrypoints": {
     "client": ["com.jsse.autoedit.AutoEditMod"]
