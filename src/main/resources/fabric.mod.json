@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "autoedit",
+  "version": "${version}",
+  "name": "AutoEdit",
+  "description": "Blockfight auto-edit macro.",
+  "authors": ["Nyx"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.jsse.autoedit.AutoEditMod"]
+  },
+  "mixins": ["autoedit.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "1.8.9",
+    "java": ">=25"
+  }
+}

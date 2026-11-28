@@ -1,0 +1,60 @@
+package com.jsse.autoedit;
+
+/**
+ * Pure rotation and distance math, free of any Minecraft types so it can be unit-tested.
+ *
+ * <p>Conventions (Minecraft 1.8.9): Y is up, angles are in degrees, yaw 0 faces +Z (south),
+ * yaw 90 faces -X (west), positive pitch looks down.
+ */
+final class AimMath {
+
+    private AimMath() {}
+
+    /** Wraps an angle difference into [-180, 180). */
+    static float wrapDegrees(float degrees) {
+        float d = degrees % 360.0f;
+        if (d >= 180.0f) d -= 360.0f;
+        if (d < -180.0f) d += 360.0f;
+        return d;
+    }
+
+    static float clampPitch(float pitch) {
+        if (pitch > 90.0f) return 90.0f;
+        if (pitch < -90.0f) return -90.0f;
+        return pitch;
+    }
+
+    /** Unit look vector {x, y, z} for the given rotation. */
+    static double[] lookVector(float yaw, float pitch) {
+        double yawRad = Math.toRadians(yaw);
+        double pitchRad = Math.toRadians(pitch);
+        double cosPitch = Math.cos(pitchRad);
+        return new double[] {
+            -Math.sin(yawRad) * cosPitch,
+            -Math.sin(pitchRad),
+            Math.cos(yawRad) * cosPitch
+        };
+    }
+
+    /** Yaw that faces the horizontal offset (dx, dz). Returns fallbackYaw when the offset is degenerate. */
+    static float yawTo(double dx, double dz, float fallbackYaw) {
+        if (Math.abs(dx) + Math.abs(dz) < 1.0e-6) return fallbackYaw;
+        return (float) Math.toDegrees(Math.atan2(-dx, dz));
+    }
+
+    /** Pitch that faces the offset (dx, dy, dz). */
+    static float pitchTo(double dx, double dy, double dz) {
+        double horizontal = Math.sqrt(dx * dx + dz * dz);
+        return (float) -Math.toDegrees(Math.atan2(dy, horizontal));
+    }
+
+    /** Distance from the point (px, py, pz) to the closest point of an axis-aligned box; 0 when inside. */
+    static double distanceToBox(double px, double py, double pz,
+                                double minX, double minY, double minZ,
+                                double maxX, double maxY, double maxZ) {
+        double dx = Math.max(Math.max(minX - px, 0.0), px - maxX);
+        double dy = Math.max(Math.max(minY - py, 0.0), py - maxY);
+        double dz = Math.max(Math.max(minZ - pz, 0.0), pz - maxZ);
+        return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+}
