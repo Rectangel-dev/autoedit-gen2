@@ -36,8 +36,9 @@ import java.util.Set;
  *       first dig already uses the shears.</li>
  *   <li>{@link #tick} (BREAKING): wait for the block to turn to air.</li>
  *   <li>Block gone: if the current crosshair can already hit an opponent, attack without touching
- *       the rotation. Otherwise aim at a point that is actually hittable, attack one tick later
- *       (so the server has the new rotation first), and rotate back.</li>
+ *       the rotation. Otherwise flick to a point that is actually hittable (at the configured
+ *       flick speed), attack one tick after arriving (so the server has the new rotation first),
+ *       and flick back.</li>
  *   <li>Place the block back against a face that is visible and within reach.</li>
  * </ol>
  *
@@ -51,12 +52,16 @@ public final class AutoEditHandler {
     private static final double MIN_LOOK_DOT = 0.5;
     private static final int HOTBAR_SIZE = 9;
 
+    /** Flick speed limits in degrees per tick. The maximum is at least the longest possible turn, i.e. instant. */
+    private static final float MIN_FLICK_SPEED = 1.0f;
+    private static final float MAX_FLICK_SPEED = 360.0f;
+
     /** Fractions of the hitbox height to try when aiming: chest, head, legs. */
     private static final double[] AIM_HEIGHTS = {0.5, 0.8, 0.2};
     /** Horizontal offsets as a fraction of the hitbox half-width: centre first, then both edges. */
     private static final double[] AIM_OFFSETS = {0.0, 0.8, -0.8};
 
-    private enum State { IDLE, BREAKING, AIMED }
+    private enum State { IDLE, BREAKING, AIMING, AIMED, RETURNING }
 
     private record Candidate(LivingEntity entity, double distance) {}
 
@@ -70,8 +75,12 @@ public final class AutoEditHandler {
     private static BlockPos targetPos = null;
 
     private static LivingEntity pendingTarget = null;
-    private static float savedYaw, savedPitch;
-    private static float aimYaw, aimPitch;
+    private static float flickSpeed = MAX_FLICK_SPEED;
+
+    private static float savedYaw, savedPitch;   // rotation before the flick
+    private static float aimYaw, aimPitch;       // rotation that hits the target
+    private static float cmdYaw, cmdPitch;       // rotation we last wrote (what the server has seen)
+    private static float mouseYaw, mousePitch;   // mouse movement accumulated during the flick
 
     private AutoEditHandler() {}
 
@@ -113,13 +122,17 @@ public final class AutoEditHandler {
         state = State.BREAKING;
     }
 
-    /** Handles {@code /autoedit <args>}; returns after printing feedback. */
+    /** Handles {@code /autoedit <args>}; prints feedback in chat. */
     public static void command(Minecraft mc, String args) {
         String[] words = args.trim().split("[\\s,]+");
-        if (words.length == 0 || !"targets".equalsIgnoreCase(words[0])) {
-            Chat.print(mc, "Usage: /autoedit | /autoedit targets [players] [passive] [mobs] [all]");
-            return;
+        switch (words[0].toLowerCase(Locale.ROOT)) {
+            case "targets" -> setTargets(mc, words);
+            case "speed" -> setFlickSpeed(mc, words);
+            default -> Chat.print(mc, "Usage: /autoedit | targets [players] [passive] [mobs] [all] | speed <deg/tick|max>");
         }
+    }
+
+    private static void setTargets(Minecraft mc, String[] words) {
         if (words.length == 1) {
             Chat.print(mc, "AutoEdit targets: " + describeTargets());
             return;
@@ -142,6 +155,39 @@ public final class AutoEditHandler {
         targets.clear();
         targets.addAll(parsed);
         Chat.print(mc, "AutoEdit targets: " + describeTargets());
+    }
+
+    private static void setFlickSpeed(Minecraft mc, String[] words) {
+        if (words.length == 1) {
+            Chat.print(mc, "AutoEdit flick speed: " + describeFlickSpeed());
+            return;
+        }
+
+        float value;
+        if ("max".equalsIgnoreCase(words[1])) {
+            value = MAX_FLICK_SPEED;
+        } else {
+            try {
+                value = Float.parseFloat(words[1]);
+            } catch (NumberFormatException e) {
+                Chat.print(mc, "Flick speed must be a number or 'max'.");
+                return;
+            }
+        }
+        if (!(value >= MIN_FLICK_SPEED && value <= MAX_FLICK_SPEED)) {
+            Chat.print(mc, "Flick speed must be between " + (int) MIN_FLICK_SPEED + " and "
+                    + (int) MAX_FLICK_SPEED + " degrees per tick, or 'max'.");
+            return;
+        }
+
+        flickSpeed = value;
+        Chat.print(mc, "AutoEdit flick speed: " + describeFlickSpeed());
+    }
+
+    private static String describeFlickSpeed() {
+        return flickSpeed >= MAX_FLICK_SPEED
+                ? "max (instant)"
+                : String.format(Locale.ROOT, "%.1f degrees/tick", flickSpeed);
     }
 
     private static String describeTargets() {
@@ -170,7 +216,9 @@ public final class AutoEditHandler {
 
         switch (state) {
             case BREAKING -> onBreaking(mc);
+            case AIMING -> onAiming(mc);
             case AIMED -> onAimed(mc);
+            case RETURNING -> onReturning(mc);
             default -> { }
         }
     }
@@ -230,26 +278,52 @@ public final class AutoEditHandler {
         savedPitch = player.pitch;
         aimYaw = savedYaw + AimMath.wrapDegrees(yaw - savedYaw);
         aimPitch = AimMath.clampPitch(pitch);
+        cmdYaw = savedYaw;
+        cmdPitch = savedPitch;
+        mouseYaw = 0.0f;
+        mousePitch = 0.0f;
 
-        setRotation(player, aimYaw, aimPitch);
         player.inventory.selectedSlot = swordSlot;
         pendingTarget = target;
-        state = State.AIMED;
+        state = State.AIMING;
+
+        // At max speed this already arrives in this tick, exactly like an instant flick.
+        if (advanceRotation(player, false)) state = State.AIMED;
+    }
+
+    /** Flicking out toward the target at the configured speed. */
+    private static void onAiming(Minecraft mc) {
+        // A slow flick takes several ticks and the opponent keeps moving: refresh the aim point.
+        // If no hittable point remains, keep the last one; the attack is re-validated anyway.
+        if (pendingTarget != null && pendingTarget.isAlive() && !pendingTarget.removed) {
+            float[] aim = findAim(mc, pendingTarget);
+            if (aim != null) {
+                aimYaw = cmdYaw + AimMath.wrapDegrees(aim[0] - cmdYaw);
+                aimPitch = AimMath.clampPitch(aim[1]);
+            }
+        }
+        if (advanceRotation(mc.player, false)) state = State.AIMED;
     }
 
     /**
-     * Runs one tick after {@link #beginAim}: the server has received the aimed rotation by now, so the
-     * attack is sent with the rotation it is supposed to have. The rotation is restored in the same tick.
+     * Runs the tick after the aim arrived: the server has the aimed rotation by now, so the attack is
+     * sent with the rotation it is supposed to have. Then the block goes back and the flick returns.
      */
     private static void onAimed(Minecraft mc) {
-        LocalClientPlayerEntity player = mc.player;
         LivingEntity target = pendingTarget;
-
-        if (target != null && canHit(mc, target, player.yaw, player.pitch)) {
+        if (target != null && canHit(mc, target, cmdYaw, cmdPitch)) {
             attack(mc, target);
         }
-        restoreRotation(player);
-        finish(mc);
+        placeBlock(mc);
+        mc.player.inventory.selectedSlot = swordSlot;
+
+        state = State.RETURNING;
+        if (advanceRotation(mc.player, true)) reset();
+    }
+
+    /** Flicking back to where the player was looking, keeping mouse movement made meanwhile. */
+    private static void onReturning(Minecraft mc) {
+        if (advanceRotation(mc.player, true)) reset();
     }
 
     // ---- Actions ------------------------------------------------------
@@ -478,10 +552,31 @@ public final class AutoEditHandler {
         player.lastPitch = pitch;
     }
 
-    /** Back to the saved rotation, keeping whatever mouse movement happened while aimed. */
+    private static void accumulateMouse(LocalClientPlayerEntity player) {
+        mouseYaw += player.yaw - cmdYaw;
+        mousePitch += player.pitch - cmdPitch;
+    }
+
+    /**
+     * Moves the player's rotation one step (at flickSpeed) toward the aim, or back toward the saved
+     * rotation plus accumulated mouse movement. Returns true once the destination is reached.
+     */
+    private static boolean advanceRotation(LocalClientPlayerEntity player, boolean returning) {
+        accumulateMouse(player);
+
+        float targetYaw = returning ? savedYaw + mouseYaw : aimYaw;
+        float targetPitch = returning ? AimMath.clampPitch(savedPitch + mousePitch) : aimPitch;
+
+        float[] next = AimMath.stepToward(cmdYaw, cmdPitch, targetYaw, targetPitch, flickSpeed);
+        cmdYaw = next[0];
+        cmdPitch = next[1];
+        setRotation(player, cmdYaw, cmdPitch);
+        return AimMath.angularDistance(cmdYaw, cmdPitch, targetYaw, targetPitch) < 1.0e-3f;
+    }
+
+    /** Snaps straight back to the saved rotation, keeping mouse movement made during the flick. */
     private static void restoreRotation(LocalClientPlayerEntity player) {
-        float mouseYaw = player.yaw - aimYaw;
-        float mousePitch = player.pitch - aimPitch;
+        accumulateMouse(player);
         setRotation(player, savedYaw + mouseYaw, AimMath.clampPitch(savedPitch + mousePitch));
     }
 
@@ -489,7 +584,9 @@ public final class AutoEditHandler {
     private static void abort(Minecraft mc) {
         LocalClientPlayerEntity player = mc.player;
         if (player != null && state != State.IDLE) {
-            if (state == State.AIMED) restoreRotation(player);
+            if (state == State.AIMING || state == State.AIMED || state == State.RETURNING) {
+                restoreRotation(player);
+            }
 
             // Only undo our own slot changes; never override a slot the player chose.
             PlayerInventory inv = player.inventory;
