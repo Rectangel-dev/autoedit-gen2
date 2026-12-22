@@ -6,7 +6,7 @@
   "client": [
     "MinecraftClientMixin",
     "ClientPlayerInteractionManagerMixin",
-    "ClientPlayNetworkHandlerMixin",
+    "NetHandlerPlayClientMixin",
     "ChatCommandMixin"
   ],
   "injectors": {
