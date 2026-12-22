@@ -14,7 +14,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
 import net.minecraft.network.packet.Packet;
-import net.minecraft.network.play.client.C03PacketPlayer;
+import net.minecraft.network.packet.PlayerMovePacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -172,7 +172,7 @@ public final class AutoEditHandler {
     // ---- Packet spoof hooks --------------------------------------------------
 
     public static boolean shouldSuppressPacket(Packet<?> packet) {
-        return spoofing && !allowSpoofPacket && packet instanceof C03PacketPlayer;
+        return spoofing && !allowSpoofPacket && packet instanceof PlayerMovePacket;
     }
 
     private static void sendSpoof(Minecraft mc) {
@@ -180,7 +180,7 @@ public final class AutoEditHandler {
         allowSpoofPacket = true;
         try {
             mc.player.networkHandler.addToSendQueue(
-                    new C03PacketPlayer.C05PacketPlayerLook(cmdYaw, cmdPitch, mc.player.onGround));
+                    new PlayerMovePacket(cmdYaw, cmdPitch, mc.player.onGround));
         } finally {
             allowSpoofPacket = false;
         }
