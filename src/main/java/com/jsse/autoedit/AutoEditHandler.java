@@ -5,6 +5,7 @@ import net.minecraft.block.material.Material;
 import net.minecraft.block.state.BlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.living.player.LocalClientPlayerEntity;
+import net.minecraft.client.network.handler.ClientPlayNetworkHandler;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.living.LivingEntity;
 import net.minecraft.entity.living.player.PlayerEntity;
@@ -14,7 +15,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
 import net.minecraft.network.packet.Packet;
-import net.minecraft.network.packet.PlayerMovePacket;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -53,7 +54,7 @@ public final class AutoEditHandler {
     private static LivingEntity pendingTarget = null;
     private static float flickSpeed = MAX_FLICK_SPEED;
 
-    /** Server-visible rotation. The camera is never written. */
+    /** Server-visible rotation. The camera (player.yaw / player.pitch) is never written. */
     private static float cmdYaw, cmdPitch;
     private static float aimYaw, aimPitch;
 
@@ -171,16 +172,17 @@ public final class AutoEditHandler {
 
     // ---- Packet spoof hooks --------------------------------------------------
 
-    public static boolean shouldSuppressPacket(Packet<?> packet) {
-        return spoofing && !allowSpoofPacket && packet instanceof PlayerMovePacket;
+    public static boolean shouldSuppressPacket(Packet packet) {
+        return spoofing && !allowSpoofPacket && packet instanceof PlayerMoveC2SPacket;
     }
 
     private static void sendSpoof(Minecraft mc) {
-        if (!spoofing || mc.player == null || mc.player.networkHandler == null) return;
+        if (!spoofing || mc.player == null) return;
+        ClientPlayNetworkHandler handler = mc.getNetworkHandler();
+        if (handler == null) return;
         allowSpoofPacket = true;
         try {
-            mc.player.networkHandler.addToSendQueue(
-                    new PlayerMovePacket(cmdYaw, cmdPitch, mc.player.onGround));
+            handler.sendPacket(new PlayerMoveC2SPacket.Angles(cmdYaw, cmdPitch, mc.player.onGround));
         } finally {
             allowSpoofPacket = false;
         }
@@ -244,6 +246,7 @@ public final class AutoEditHandler {
         LocalClientPlayerEntity player = mc.player;
         List<LivingEntity> candidates = findTargets(mc);
 
+        // 1) The real camera already hits someone: no spoof, no flick.
         for (LivingEntity target : candidates) {
             if (canHit(mc, target, player.yaw, player.pitch)) {
                 attack(mc, target);
@@ -252,6 +255,7 @@ public final class AutoEditHandler {
             }
         }
 
+        // 2) Aim at a point that is genuinely hittable.
         for (LivingEntity target : candidates) {
             float[] aim = findAim(mc, target);
             if (aim != null) {
@@ -260,6 +264,7 @@ public final class AutoEditHandler {
             }
         }
 
+        // 3) Nobody hittable: no aiming, no hit, just replace.
         finish(mc);
     }
 
