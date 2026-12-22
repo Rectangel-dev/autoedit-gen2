@@ -16,6 +16,7 @@ import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraft.network.packet.c2s.play.SelectedSlotC2SPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -40,17 +41,7 @@ public final class AutoEditHandler {
     private static final double[] AIM_HEIGHTS = {0.5, 0.8, 0.2};
     private static final double[] AIM_OFFSETS = {0.0, 0.8, -0.8};
 
-    private enum State {
-        IDLE,
-        BREAKING,
-        AIMING,
-        SWITCH_TO_SWORD,
-        ATTACK,
-        SWITCH_TO_BLOCK,
-        PLACE_BLOCK,
-        SWITCH_BACK_TO_SWORD,
-        RETURNING
-    }
+    private enum State { IDLE, BREAKING, AIMING, RETURNING }
 
     private record Candidate(LivingEntity entity, double distance) {}
 
@@ -70,11 +61,6 @@ public final class AutoEditHandler {
 
     private static boolean spoofing = false;
     private static boolean allowSpoofPacket = false;
-
-    /** One slot change per tick, and never in the same tick as an attack or a block place. */
-    private static long currentTick = 0;
-    private static long lastSlotChangeTick = -1;
-    private static boolean slotChangedThisTick = false;
 
     private AutoEditHandler() {}
 
@@ -107,7 +93,6 @@ public final class AutoEditHandler {
         targetPos = new BlockPos(pos.getX(), pos.getY(), pos.getZ());
         pendingTarget = null;
 
-        // The first slot change happens here, in its own tick.
         setSlot(mc, shearsSlot);
         state = State.BREAKING;
     }
@@ -208,13 +193,13 @@ public final class AutoEditHandler {
     // ---- Tick ----------------------------------------------------------------
 
     public static void tick(Minecraft mc) {
-        currentTick++;
-        slotChangedThisTick = false;
-
         if (mc.player == null || mc.world == null || mc.interactionManager == null) {
             reset();
             return;
         }
+
+        updateHeadVisual(mc);
+
         if (state == State.IDLE) return;
 
         if (state == State.RETURNING) {
@@ -232,17 +217,11 @@ public final class AutoEditHandler {
             return;
         }
 
-        // Rotation spoof is sent on every tick while active, independent of slot state.
         sendSpoof(mc);
 
         switch (state) {
             case BREAKING -> onBreaking(mc);
             case AIMING -> onAiming(mc);
-            case SWITCH_TO_SWORD -> onSwitchToSword(mc);
-            case ATTACK -> onAttack(mc);
-            case SWITCH_TO_BLOCK -> onSwitchToBlock(mc);
-            case PLACE_BLOCK -> onPlaceBlock(mc);
-            case SWITCH_BACK_TO_SWORD -> onSwitchBackToSword(mc);
             default -> {}
         }
     }
@@ -271,104 +250,95 @@ public final class AutoEditHandler {
         LocalClientPlayerEntity player = mc.player;
         List<LivingEntity> candidates = findTargets(mc);
 
-        // 1) The real camera already hits someone: no spoof, no flick.
-        for (LivingEntity target : candidates) {
-            if (canHit(mc, target, player.yaw, player.pitch)) {
-                pendingTarget = target;
-                // We are still holding shears. We must switch to sword first, in this tick.
-                setSlot(mc, swordSlot);
-                state = State.ATTACK;
-                return;
+        LivingEntity target = null;
+        float wantedYaw = player.yaw;
+        float wantedPitch = player.pitch;
+        boolean needRotation = false;
+
+        // 1) Real camera already hits someone — no flick needed.
+        for (LivingEntity t : candidates) {
+            if (canHit(mc, t, player.yaw, player.pitch)) {
+                target = t;
+                break;
             }
         }
 
-        // 2) Aim at a point that is genuinely hittable.
-        for (LivingEntity target : candidates) {
-            float[] aim = findAim(mc, target);
-            if (aim != null) {
-                beginAim(mc, target, aim[0], aim[1]);
-                return;
+        // 2) Otherwise find an aim point.
+        if (target == null) {
+            for (LivingEntity t : candidates) {
+                float[] aim = findAim(mc, t);
+                if (aim != null) {
+                    target = t;
+                    wantedYaw = aim[0];
+                    wantedPitch = aim[1];
+                    needRotation = true;
+                    break;
+                }
             }
         }
 
-        // 3) Nobody hittable: no aiming, no hit, just replace.
-        // We are still holding shears; switch back to sword after placing.
-        finishWithoutTarget(mc);
-    }
+        if (target == null) {
+            // Nobody hittable. Just replace the block and go back to sword.
+            setSlot(mc, blockSlot);
+            placeBlock(mc);
+            setSlot(mc, swordSlot);
+            targetPos = null;
+            reset();
+            return;
+        }
 
-    private static void beginAim(Minecraft mc, LivingEntity target, float yaw, float pitch) {
-        LocalClientPlayerEntity player = mc.player;
-        aimYaw = player.yaw + AimMath.wrapDegrees(yaw - player.yaw);
-        aimPitch = AimMath.clampPitch(pitch);
+        pendingTarget = target;
+
+        if (!needRotation) {
+            // Camera already on target — attack this tick, no flick.
+            performAttackSequence(mc, target);
+            return;
+        }
+
+        // Begin silent rotation. cmdYaw/Pitch starts at the real camera.
+        aimYaw = player.yaw + AimMath.wrapDegrees(wantedYaw - player.yaw);
+        aimPitch = AimMath.clampPitch(wantedPitch);
         cmdYaw = player.yaw;
         cmdPitch = player.pitch;
         spoofing = true;
-        pendingTarget = target;
         state = State.AIMING;
-
-        // Do not change slot here; we are still holding shears.
-        if (advanceRotation(mc, player, false)) {
-            state = State.AIMING; // stay until rotation complete
-        }
+        sendSpoof(mc);
     }
 
     private static void onAiming(Minecraft mc) {
-        if (pendingTarget != null && pendingTarget.isAlive() && !pendingTarget.removed) {
-            float[] aim = findAim(mc, pendingTarget);
-            if (aim != null) {
-                aimYaw = cmdYaw + AimMath.wrapDegrees(aim[0] - cmdYaw);
-                aimPitch = AimMath.clampPitch(aim[1]);
-            }
+        if (pendingTarget == null || !pendingTarget.isAlive() || pendingTarget.removed) {
+            abort(mc);
+            return;
         }
+
+        // Keep aim locked to the moving target.
+        float[] aim = findAim(mc, pendingTarget);
+        if (aim != null) {
+            aimYaw = cmdYaw + AimMath.wrapDegrees(aim[0] - cmdYaw);
+            aimPitch = AimMath.clampPitch(aim[1]);
+        }
+
         if (advanceRotation(mc, mc.player, false)) {
-            // Rotation is now on target. Switch to sword in this tick, then attack next tick.
-            setSlot(mc, swordSlot);
-            state = State.ATTACK;
+            performAttackSequence(mc, pendingTarget);
         }
     }
 
-    private static void onSwitchToSword(Minecraft mc) {
-        // This state is only used if we need to delay; currently unused.
-        // Slot change happens in onBlockBroken/onAiming, and attack happens in ATTACK state.
-    }
-
-    private static void onAttack(Minecraft mc) {
-        // Never attack in the same tick as a slot change.
-        if (slotChangedThisTick) return;
-
-        LivingEntity target = pendingTarget;
-        if (target != null && canHit(mc, target, cmdYaw, cmdPitch)) {
+    private static void performAttackSequence(Minecraft mc, LivingEntity target) {
+        // Fast firing: all slot changes carry their own packet, sent in the right order.
+        // Packet stream: C09(sword) -> C02(attack) -> C09(block) -> useBlock -> C09(sword)
+        setSlot(mc, swordSlot);
+        if (canHit(mc, target, cmdYaw, cmdPitch)) {
             attack(mc, target);
         }
         pendingTarget = null;
 
-        // After attacking, we need to place a block. Switch to block slot in this tick.
         if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
             setSlot(mc, blockSlot);
-            state = State.PLACE_BLOCK;
-        } else {
-            // No block to place; switch back to sword and start returning.
-            setSlot(mc, swordSlot);
-            state = State.RETURNING;
+            placeBlock(mc);
         }
-    }
 
-    private static void onSwitchToBlock(Minecraft mc) {
-        // Unused; slot change happens in onAttack.
-    }
-
-    private static void onPlaceBlock(Minecraft mc) {
-        // Never place in the same tick as a slot change.
-        if (slotChangedThisTick) return;
-
-        placeBlock(mc);
-        // Now switch back to sword in this tick.
         setSlot(mc, swordSlot);
-        state = State.SWITCH_BACK_TO_SWORD;
-    }
-
-    private static void onSwitchBackToSword(Minecraft mc) {
-        // Slot change already happened in onPlaceBlock. Wait one tick before returning.
+        targetPos = null;
         state = State.RETURNING;
     }
 
@@ -381,22 +351,23 @@ public final class AutoEditHandler {
         sendSpoof(mc);
     }
 
+    // ---- Head visual (F5) ----------------------------------------------------
+
+    /**
+     * Makes the character's head visibly turn toward the aim in F5, while the
+     * camera (player.yaw / player.pitch) stays where the player is actually looking.
+     * The body stays oriented to the camera; only the head follows the aim.
+     */
+    private static void updateHeadVisual(Minecraft mc) {
+        if (!spoofing || mc.player == null) return;
+        mc.player.headYaw = cmdYaw;
+    }
+
     // ---- Actions -------------------------------------------------------------
 
     private static void attack(Minecraft mc, Entity target) {
         mc.player.swingArm();
         mc.interactionManager.attackEntity(mc.player, target);
-    }
-
-    private static void finishWithoutTarget(Minecraft mc) {
-        // No target to attack. Place a block if possible, then return to sword.
-        if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
-            setSlot(mc, blockSlot);
-            state = State.PLACE_BLOCK;
-        } else {
-            setSlot(mc, swordSlot);
-            state = State.RETURNING;
-        }
     }
 
     private static void placeBlock(Minecraft mc) {
@@ -566,16 +537,19 @@ public final class AutoEditHandler {
     }
 
     /**
-     * Changes the selected slot only if it is different from the current one,
-     * and only if no other slot change has happened this tick.
+     * Changes the selected slot and immediately sends the C09 slot-change packet,
+     * so the server sees the new slot before any subsequent attack/use packet in
+     * the same tick. This is what makes fast firing pass Vulcan's Held Item Slot
+     * badpackets check.
      */
     private static void setSlot(Minecraft mc, int slot) {
         if (slot < 0 || slot >= HOTBAR_SIZE) return;
         if (mc.player.inventory.selectedSlot == slot) return;
-        if (slotChangedThisTick) return;
         mc.player.inventory.selectedSlot = slot;
-        lastSlotChangeTick = currentTick;
-        slotChangedThisTick = true;
+        ClientPlayNetworkHandler handler = mc.getNetworkHandler();
+        if (handler != null) {
+            handler.sendPacket(new SelectedSlotC2SPacket(slot));
+        }
     }
 
     // ---- Helpers -------------------------------------------------------------
@@ -608,7 +582,7 @@ public final class AutoEditHandler {
             PlayerInventory inv = player.inventory;
             if (swordSlot >= 0
                     && (inv.selectedSlot == shearsSlot || inv.selectedSlot == blockSlot)) {
-                inv.selectedSlot = swordSlot;
+                setSlot(mc, swordSlot);
             }
         }
 
@@ -630,7 +604,5 @@ public final class AutoEditHandler {
         swordSlot = -1;
         shearsSlot = -1;
         blockSlot = -1;
-        lastSlotChangeTick = -1;
-        slotChangedThisTick = false;
     }
 }
