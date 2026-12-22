@@ -41,7 +41,18 @@ public final class AutoEditHandler {
     private static final double[] AIM_HEIGHTS = {0.5, 0.8, 0.2};
     private static final double[] AIM_OFFSETS = {0.0, 0.8, -0.8};
 
-    private enum State { IDLE, BREAKING, AIMING, RETURNING }
+    private enum State {
+        IDLE,
+        BREAKING,
+        AIMING,
+        SETTLE,
+        SWITCH_TO_SWORD,
+        ATTACK,
+        SWITCH_TO_BLOCK,
+        PLACE,
+        SWITCH_BACK,
+        RETURNING
+    }
 
     private record Candidate(LivingEntity entity, double distance) {}
 
@@ -54,6 +65,7 @@ public final class AutoEditHandler {
     private static BlockPos targetPos = null;
     private static LivingEntity pendingTarget = null;
     private static float flickSpeed = MAX_FLICK_SPEED;
+    private static int settleTicks = 0;
 
     /** Server-visible rotation. The camera (player.yaw / player.pitch) is never written. */
     private static float cmdYaw, cmdPitch;
@@ -92,6 +104,7 @@ public final class AutoEditHandler {
         blockSlot = findBlockSlot(inv, block, block.getMetadataFromState(blockState));
         targetPos = new BlockPos(pos.getX(), pos.getY(), pos.getZ());
         pendingTarget = null;
+        settleTicks = 0;
 
         setSlot(mc, shearsSlot);
         state = State.BREAKING;
@@ -172,22 +185,52 @@ public final class AutoEditHandler {
         if (state != State.IDLE) abort(mc);
     }
 
-    // ---- Packet spoof hooks --------------------------------------------------
+    // ---- Packet rewrite API (called from mixins) -----------------------------
 
-    public static boolean shouldSuppressPacket(Packet packet) {
-        return spoofing && !allowSpoofPacket && packet instanceof PlayerMoveC2SPacket;
+    public static boolean isSpoofing() {
+        return spoofing;
     }
 
-    private static void sendSpoof(Minecraft mc) {
-        if (!spoofing || mc.player == null) return;
+    public static boolean isAllowSpoofPacket() {
+        return allowSpoofPacket;
+    }
+
+    /**
+     * Builds a replacement movement packet that keeps the original position
+     * and onGround flags but swaps the yaw/pitch for the spoofed rotation.
+     * Returns null when there is nothing to rewrite.
+     */
+    public static Packet rewriteMovePacket(PlayerMoveC2SPacket original) {
+        if (!spoofing) return null;
+        if (original.hasPos()) {
+            return new PlayerMoveC2SPacket.PositionAndAngles(
+                    original.getX(), original.getMinY(), original.getZ(),
+                    cmdYaw, cmdPitch, original.getOnGround());
+        }
+        return new PlayerMoveC2SPacket.Angles(cmdYaw, cmdPitch, original.getOnGround());
+    }
+
+    /** Sends the rewritten packet without re-triggering the rewrite mixin. */
+    public static void sendRewritten(Packet packet) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) return;
         ClientPlayNetworkHandler handler = mc.getNetworkHandler();
         if (handler == null) return;
         allowSpoofPacket = true;
         try {
-            handler.sendPacket(new PlayerMoveC2SPacket.Angles(cmdYaw, cmdPitch, mc.player.onGround));
+            handler.sendPacket(packet);
         } finally {
             allowSpoofPacket = false;
         }
+    }
+
+    /** Sets the model head yaw after the entity tick so F5 shows the aim without moving the camera. */
+    public static void applyHeadYaw(LivingEntity entity) {
+        if (!spoofing) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player == null) return;
+        if (entity != mc.player) return;
+        entity.headYaw = cmdYaw;
     }
 
     // ---- Tick ----------------------------------------------------------------
@@ -197,31 +240,23 @@ public final class AutoEditHandler {
             reset();
             return;
         }
-
-        updateHeadVisual(mc);
-
         if (state == State.IDLE) return;
-
-        if (state == State.RETURNING) {
-            if (!toggled || !isRunnable(mc)) {
-                spoofing = false;
-                reset();
-                return;
-            }
-            onReturning(mc);
-            return;
-        }
 
         if (!toggled || !isRunnable(mc) || !isHolding(mc)) {
             abort(mc);
             return;
         }
 
-        sendSpoof(mc);
-
         switch (state) {
             case BREAKING -> onBreaking(mc);
             case AIMING -> onAiming(mc);
+            case SETTLE -> onSettle(mc);
+            case SWITCH_TO_SWORD -> onSwitchToSword(mc);
+            case ATTACK -> onAttack(mc);
+            case SWITCH_TO_BLOCK -> onSwitchToBlock(mc);
+            case PLACE -> onPlace(mc);
+            case SWITCH_BACK -> onSwitchBack(mc);
+            case RETURNING -> onReturning(mc);
             default -> {}
         }
     }
@@ -276,28 +311,26 @@ public final class AutoEditHandler {
         }
 
         if (target == null) {
-            setSlot(mc, blockSlot);
-            placeBlock(mc);
-            setSlot(mc, swordSlot);
-            targetPos = null;
-            reset();
+            if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
+                state = State.SWITCH_TO_BLOCK;
+            } else {
+                state = State.SWITCH_BACK;
+            }
             return;
         }
 
         pendingTarget = target;
 
         if (!needRotation) {
-            performAttackSequence(mc, target);
-            return;
+            state = State.SWITCH_TO_SWORD;
+        } else {
+            aimYaw = player.yaw + AimMath.wrapDegrees(wantedYaw - player.yaw);
+            aimPitch = AimMath.clampPitch(wantedPitch);
+            cmdYaw = player.yaw;
+            cmdPitch = player.pitch;
+            spoofing = true;
+            state = State.AIMING;
         }
-
-        aimYaw = player.yaw + AimMath.wrapDegrees(wantedYaw - player.yaw);
-        aimPitch = AimMath.clampPitch(wantedPitch);
-        cmdYaw = player.yaw;
-        cmdPitch = player.pitch;
-        spoofing = true;
-        state = State.AIMING;
-        sendSpoof(mc);
     }
 
     private static void onAiming(Minecraft mc) {
@@ -313,42 +346,64 @@ public final class AutoEditHandler {
         }
 
         if (advanceRotation(mc, mc.player, false)) {
-            performAttackSequence(mc, pendingTarget);
+            // Wait one tick so the rotation is not "snap + hit" in the same tick.
+            settleTicks = 1;
+            state = State.SETTLE;
         }
     }
 
-    private static void performAttackSequence(Minecraft mc, LivingEntity target) {
-        // Packet stream this tick: C09(sword) -> attack -> C09(block) -> useBlock -> C09(sword)
+    private static void onSettle(Minecraft mc) {
+        settleTicks--;
+        if (settleTicks <= 0) {
+            state = State.SWITCH_TO_SWORD;
+        }
+    }
+
+    private static void onSwitchToSword(Minecraft mc) {
         setSlot(mc, swordSlot);
-        if (canHit(mc, target, cmdYaw, cmdPitch)) {
+        state = State.ATTACK;
+    }
+
+    private static void onAttack(Minecraft mc) {
+        LivingEntity target = pendingTarget;
+        if (target != null && canHit(mc, target, cmdYaw, cmdPitch)) {
             attack(mc, target);
         }
         pendingTarget = null;
 
         if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
-            setSlot(mc, blockSlot);
-            placeBlock(mc);
+            state = State.SWITCH_TO_BLOCK;
+        } else {
+            state = State.SWITCH_BACK;
         }
+    }
 
-        setSlot(mc, swordSlot);
+    private static void onSwitchToBlock(Minecraft mc) {
+        setSlot(mc, blockSlot);
+        state = State.PLACE;
+    }
+
+    private static void onPlace(Minecraft mc) {
+        placeBlock(mc);
+        state = State.SWITCH_BACK;
+    }
+
+    private static void onSwitchBack(Minecraft mc) {
+        // Return to shears so the next wool break can start without another C09.
+        setSlot(mc, shearsSlot);
         targetPos = null;
-        state = State.RETURNING;
+        if (spoofing) {
+            state = State.RETURNING;
+        } else {
+            reset();
+        }
     }
 
     private static void onReturning(Minecraft mc) {
         if (advanceRotation(mc, mc.player, true)) {
             spoofing = false;
             reset();
-            return;
         }
-        sendSpoof(mc);
-    }
-
-    // ---- Head visual (F5) ----------------------------------------------------
-
-    private static void updateHeadVisual(Minecraft mc) {
-        if (!spoofing || mc.player == null) return;
-        mc.player.headYaw = cmdYaw;
     }
 
     // ---- Actions -------------------------------------------------------------
@@ -524,6 +579,10 @@ public final class AutoEditHandler {
         return bestSlot;
     }
 
+    /**
+     * One C09 per call, and the state machine guarantees this is never called
+     * in the same tick as an attack or a block placement.
+     */
     private static void setSlot(Minecraft mc, int slot) {
         if (slot < 0 || slot >= HOTBAR_SIZE) return;
         if (mc.player.inventory.selectedSlot == slot) return;
@@ -550,8 +609,12 @@ public final class AutoEditHandler {
         float targetPitch = returning ? AimMath.clampPitch(player.pitch) : aimPitch;
         float grid = AimMath.sensitivityGrid(mc.options.mouseSensitivity);
 
+        // Ease out near the target so the rotation decelerates instead of moving at constant speed.
+        float distance = AimMath.angularDistance(cmdYaw, cmdPitch, targetYaw, targetPitch);
+        float maxStep = Math.min(flickSpeed, distance * 0.5f + 2.0f);
+
         float[] next = AimMath.stepTowardGridded(
-                cmdYaw, cmdPitch, targetYaw, targetPitch, flickSpeed, grid);
+                cmdYaw, cmdPitch, targetYaw, targetPitch, maxStep, grid);
         cmdYaw = next[0];
         cmdPitch = AimMath.clampPitch(next[1]);
 
@@ -561,15 +624,14 @@ public final class AutoEditHandler {
     private static void abort(Minecraft mc) {
         LocalClientPlayerEntity player = mc.player;
         if (player != null && state != State.IDLE) {
-            PlayerInventory inv = player.inventory;
-            if (swordSlot >= 0
-                    && (inv.selectedSlot == shearsSlot || inv.selectedSlot == blockSlot)) {
+            if (swordSlot >= 0) {
                 setSlot(mc, swordSlot);
             }
         }
 
         targetPos = null;
         pendingTarget = null;
+        settleTicks = 0;
 
         if (spoofing) {
             state = State.RETURNING;
@@ -586,5 +648,6 @@ public final class AutoEditHandler {
         swordSlot = -1;
         shearsSlot = -1;
         blockSlot = -1;
+        settleTicks = 0;
     }
 }
