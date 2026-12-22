@@ -8,12 +8,6 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * In 1.8.9 the client sends packets through NetHandlerPlayClient.addToSendQueue.
- * While AutoEdit is spoofing a rotation, cancel every real C03PacketPlayer
- * movement packet; the spoofed Look-only packet is sent directly from
- * AutoEditHandler.sendSpoof and is not cancelled.
- */
 @Mixin(NetHandlerPlayClient.class)
 public class NetHandlerPlayClientMixin {
 
