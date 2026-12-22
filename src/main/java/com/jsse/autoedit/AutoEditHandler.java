@@ -13,8 +13,8 @@ import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
-import net.minecraft.network.Packet;
-import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraft.network.packet.Packet;
+import net.minecraft.network.play.client.C03PacketPlayer;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -33,10 +33,6 @@ public final class AutoEditHandler {
     private static final double ATTACK_REACH = 3.0;
     private static final int HOTBAR_SIZE = 9;
 
-    /**
-     * Flick speed limits in degrees per tick. Capped at 28 so the rotation
-     * never snaps harder than a fast human flick.
-     */
     private static final float MIN_FLICK_SPEED = 1.0f;
     private static final float MAX_FLICK_SPEED = 28.0f;
 
@@ -61,14 +57,7 @@ public final class AutoEditHandler {
     private static float cmdYaw, cmdPitch;
     private static float aimYaw, aimPitch;
 
-    /** True while a spoofed look packet should replace the real one. */
     private static boolean spoofing = false;
-
-    /**
-     * True only for the single packet we send ourselves from {@link #sendSpoof}.
-     * The packet mixin lets that one through and cancels every other
-     * PlayerMoveC2SPacket while spoofing.
-     */
     private static boolean allowSpoofPacket = false;
 
     private AutoEditHandler() {}
@@ -182,20 +171,16 @@ public final class AutoEditHandler {
 
     // ---- Packet spoof hooks --------------------------------------------------
 
-    /**
-     * Called from the packet mixin. Cancels every outgoing PlayerMoveC2SPacket
-     * while spoofing, except the one {@link #sendSpoof} just sent.
-     */
     public static boolean shouldSuppressPacket(Packet<?> packet) {
-        return spoofing && !allowSpoofPacket && packet instanceof PlayerMoveC2SPacket;
+        return spoofing && !allowSpoofPacket && packet instanceof C03PacketPlayer;
     }
 
     private static void sendSpoof(Minecraft mc) {
         if (!spoofing || mc.player == null || mc.player.networkHandler == null) return;
         allowSpoofPacket = true;
         try {
-            mc.player.networkHandler.sendPacket(
-                    new PlayerMoveC2SPacket.LookOnly(cmdYaw, cmdPitch, mc.player.onGround));
+            mc.player.networkHandler.addToSendQueue(
+                    new C03PacketPlayer.C05PacketPlayerLook(cmdYaw, cmdPitch, mc.player.onGround));
         } finally {
             allowSpoofPacket = false;
         }
@@ -259,7 +244,6 @@ public final class AutoEditHandler {
         LocalClientPlayerEntity player = mc.player;
         List<LivingEntity> candidates = findTargets(mc);
 
-        // 1) The real camera already hits someone: no spoof, no flick.
         for (LivingEntity target : candidates) {
             if (canHit(mc, target, player.yaw, player.pitch)) {
                 attack(mc, target);
@@ -268,7 +252,6 @@ public final class AutoEditHandler {
             }
         }
 
-        // 2) Aim at a point that is genuinely hittable.
         for (LivingEntity target : candidates) {
             float[] aim = findAim(mc, target);
             if (aim != null) {
@@ -277,7 +260,6 @@ public final class AutoEditHandler {
             }
         }
 
-        // 3) Nobody hittable: no aiming, no hit, just replace.
         finish(mc);
     }
 
@@ -523,10 +505,6 @@ public final class AutoEditHandler {
         return mc.focused && mc.options.attackKey.isPressed();
     }
 
-    /**
-     * Moves the server-visible rotation one gridded step toward the aim or back
-     * toward the real camera. Never writes player.yaw / player.pitch.
-     */
     private static boolean advanceRotation(Minecraft mc, LocalClientPlayerEntity player, boolean returning) {
         float targetYaw = returning ? player.yaw : aimYaw;
         float targetPitch = returning ? AimMath.clampPitch(player.pitch) : aimPitch;
