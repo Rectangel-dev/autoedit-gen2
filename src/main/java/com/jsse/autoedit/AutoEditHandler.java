@@ -16,7 +16,7 @@ import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
-import net.minecraft.network.packet.c2s.play.SelectedSlotC2SPacket;
+import net.minecraft.network.packet.c2s.play.SelectSlotC2SPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -255,7 +255,6 @@ public final class AutoEditHandler {
         float wantedPitch = player.pitch;
         boolean needRotation = false;
 
-        // 1) Real camera already hits someone — no flick needed.
         for (LivingEntity t : candidates) {
             if (canHit(mc, t, player.yaw, player.pitch)) {
                 target = t;
@@ -263,7 +262,6 @@ public final class AutoEditHandler {
             }
         }
 
-        // 2) Otherwise find an aim point.
         if (target == null) {
             for (LivingEntity t : candidates) {
                 float[] aim = findAim(mc, t);
@@ -278,7 +276,6 @@ public final class AutoEditHandler {
         }
 
         if (target == null) {
-            // Nobody hittable. Just replace the block and go back to sword.
             setSlot(mc, blockSlot);
             placeBlock(mc);
             setSlot(mc, swordSlot);
@@ -290,12 +287,10 @@ public final class AutoEditHandler {
         pendingTarget = target;
 
         if (!needRotation) {
-            // Camera already on target — attack this tick, no flick.
             performAttackSequence(mc, target);
             return;
         }
 
-        // Begin silent rotation. cmdYaw/Pitch starts at the real camera.
         aimYaw = player.yaw + AimMath.wrapDegrees(wantedYaw - player.yaw);
         aimPitch = AimMath.clampPitch(wantedPitch);
         cmdYaw = player.yaw;
@@ -311,7 +306,6 @@ public final class AutoEditHandler {
             return;
         }
 
-        // Keep aim locked to the moving target.
         float[] aim = findAim(mc, pendingTarget);
         if (aim != null) {
             aimYaw = cmdYaw + AimMath.wrapDegrees(aim[0] - cmdYaw);
@@ -324,8 +318,7 @@ public final class AutoEditHandler {
     }
 
     private static void performAttackSequence(Minecraft mc, LivingEntity target) {
-        // Fast firing: all slot changes carry their own packet, sent in the right order.
-        // Packet stream: C09(sword) -> C02(attack) -> C09(block) -> useBlock -> C09(sword)
+        // Packet stream this tick: C09(sword) -> attack -> C09(block) -> useBlock -> C09(sword)
         setSlot(mc, swordSlot);
         if (canHit(mc, target, cmdYaw, cmdPitch)) {
             attack(mc, target);
@@ -353,11 +346,6 @@ public final class AutoEditHandler {
 
     // ---- Head visual (F5) ----------------------------------------------------
 
-    /**
-     * Makes the character's head visibly turn toward the aim in F5, while the
-     * camera (player.yaw / player.pitch) stays where the player is actually looking.
-     * The body stays oriented to the camera; only the head follows the aim.
-     */
     private static void updateHeadVisual(Minecraft mc) {
         if (!spoofing || mc.player == null) return;
         mc.player.headYaw = cmdYaw;
@@ -536,19 +524,13 @@ public final class AutoEditHandler {
         return bestSlot;
     }
 
-    /**
-     * Changes the selected slot and immediately sends the C09 slot-change packet,
-     * so the server sees the new slot before any subsequent attack/use packet in
-     * the same tick. This is what makes fast firing pass Vulcan's Held Item Slot
-     * badpackets check.
-     */
     private static void setSlot(Minecraft mc, int slot) {
         if (slot < 0 || slot >= HOTBAR_SIZE) return;
         if (mc.player.inventory.selectedSlot == slot) return;
         mc.player.inventory.selectedSlot = slot;
         ClientPlayNetworkHandler handler = mc.getNetworkHandler();
         if (handler != null) {
-            handler.sendPacket(new SelectedSlotC2SPacket(slot));
+            handler.sendPacket(new SelectSlotC2SPacket(slot));
         }
     }
 
