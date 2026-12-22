@@ -7,6 +7,7 @@
     "MinecraftClientMixin",
     "ClientPlayerInteractionManagerMixin",
     "ClientPlayNetworkHandlerMixin",
+    "LivingEntityMixin",
     "ChatCommandMixin"
   ],
   "injectors": {
