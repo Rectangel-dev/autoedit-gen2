@@ -16,7 +16,6 @@ import net.minecraft.item.ShearsItem;
 import net.minecraft.item.SwordItem;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
-import net.minecraft.network.packet.c2s.play.SelectSlotC2SPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
@@ -46,11 +45,11 @@ public final class AutoEditHandler {
         BREAKING,
         AIMING,
         SETTLE,
-        SWITCH_TO_SWORD,
+        WAIT_ATTACK,
         ATTACK,
-        SWITCH_TO_BLOCK,
+        WAIT_PLACE,
         PLACE,
-        SWITCH_BACK,
+        WAIT_BACK,
         RETURNING
     }
 
@@ -196,9 +195,9 @@ public final class AutoEditHandler {
     }
 
     /**
-     * Builds a replacement movement packet that keeps the original position
-     * and onGround flags but swaps the yaw/pitch for the spoofed rotation.
-     * Returns null when there is nothing to rewrite.
+     * Replaces the outgoing movement packet's rotation with the spoofed one,
+     * keeping the original position and onGround flags. Never sends a
+     * rotation-only packet, so there is no duplicate-look pattern.
      */
     public static Packet rewriteMovePacket(PlayerMoveC2SPacket original) {
         if (!spoofing) return null;
@@ -210,7 +209,6 @@ public final class AutoEditHandler {
         return new PlayerMoveC2SPacket.Angles(cmdYaw, cmdPitch, original.getOnGround());
     }
 
-    /** Sends the rewritten packet without re-triggering the rewrite mixin. */
     public static void sendRewritten(Packet packet) {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null) return;
@@ -224,7 +222,6 @@ public final class AutoEditHandler {
         }
     }
 
-    /** Sets the model head yaw after the entity tick so F5 shows the aim without moving the camera. */
     public static void applyHeadYaw(LivingEntity entity) {
         if (!spoofing) return;
         Minecraft mc = Minecraft.getInstance();
@@ -251,11 +248,11 @@ public final class AutoEditHandler {
             case BREAKING -> onBreaking(mc);
             case AIMING -> onAiming(mc);
             case SETTLE -> onSettle(mc);
-            case SWITCH_TO_SWORD -> onSwitchToSword(mc);
+            case WAIT_ATTACK -> onWaitAttack(mc);
             case ATTACK -> onAttack(mc);
-            case SWITCH_TO_BLOCK -> onSwitchToBlock(mc);
+            case WAIT_PLACE -> onWaitPlace(mc);
             case PLACE -> onPlace(mc);
-            case SWITCH_BACK -> onSwitchBack(mc);
+            case WAIT_BACK -> onWaitBack(mc);
             case RETURNING -> onReturning(mc);
             default -> {}
         }
@@ -312,9 +309,11 @@ public final class AutoEditHandler {
 
         if (target == null) {
             if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
-                state = State.SWITCH_TO_BLOCK;
+                setSlot(mc, blockSlot);
+                state = State.WAIT_PLACE;
             } else {
-                state = State.SWITCH_BACK;
+                setSlot(mc, shearsSlot);
+                state = State.WAIT_BACK;
             }
             return;
         }
@@ -322,7 +321,10 @@ public final class AutoEditHandler {
         pendingTarget = target;
 
         if (!needRotation) {
-            state = State.SWITCH_TO_SWORD;
+            // Camera already on target. Slot change goes out this tick (vanilla),
+            // attack waits one tick so the two never share a tick.
+            setSlot(mc, swordSlot);
+            state = State.WAIT_ATTACK;
         } else {
             aimYaw = player.yaw + AimMath.wrapDegrees(wantedYaw - player.yaw);
             aimPitch = AimMath.clampPitch(wantedPitch);
@@ -346,7 +348,6 @@ public final class AutoEditHandler {
         }
 
         if (advanceRotation(mc, mc.player, false)) {
-            // Wait one tick so the rotation is not "snap + hit" in the same tick.
             settleTicks = 1;
             state = State.SETTLE;
         }
@@ -355,16 +356,19 @@ public final class AutoEditHandler {
     private static void onSettle(Minecraft mc) {
         settleTicks--;
         if (settleTicks <= 0) {
-            state = State.SWITCH_TO_SWORD;
+            setSlot(mc, swordSlot);
+            state = State.WAIT_ATTACK;
         }
     }
 
-    private static void onSwitchToSword(Minecraft mc) {
-        setSlot(mc, swordSlot);
+    private static void onWaitAttack(Minecraft mc) {
+        // This tick exists purely so the vanilla C09 lands alone.
         state = State.ATTACK;
     }
 
     private static void onAttack(Minecraft mc) {
+        // No C09 was sent this tick. Rotation packet already went out earlier
+        // in the tick, so the server sees: rotation -> attack.
         LivingEntity target = pendingTarget;
         if (target != null && canHit(mc, target, cmdYaw, cmdPitch)) {
             attack(mc, target);
@@ -372,25 +376,25 @@ public final class AutoEditHandler {
         pendingTarget = null;
 
         if (blockSlot >= 0 && targetPos != null && mc.world.isAir(targetPos)) {
-            state = State.SWITCH_TO_BLOCK;
+            setSlot(mc, blockSlot);
+            state = State.WAIT_PLACE;
         } else {
-            state = State.SWITCH_BACK;
+            setSlot(mc, shearsSlot);
+            state = State.WAIT_BACK;
         }
     }
 
-    private static void onSwitchToBlock(Minecraft mc) {
-        setSlot(mc, blockSlot);
+    private static void onWaitPlace(Minecraft mc) {
         state = State.PLACE;
     }
 
     private static void onPlace(Minecraft mc) {
         placeBlock(mc);
-        state = State.SWITCH_BACK;
+        setSlot(mc, shearsSlot);
+        state = State.WAIT_BACK;
     }
 
-    private static void onSwitchBack(Minecraft mc) {
-        // Return to shears so the next wool break can start without another C09.
-        setSlot(mc, shearsSlot);
+    private static void onWaitBack(Minecraft mc) {
         targetPos = null;
         if (spoofing) {
             state = State.RETURNING;
@@ -580,17 +584,14 @@ public final class AutoEditHandler {
     }
 
     /**
-     * One C09 per call, and the state machine guarantees this is never called
-     * in the same tick as an attack or a block placement.
+     * Changes the selected slot WITHOUT sending a packet. Vanilla's controller
+     * emits exactly one C09 on its own next tick, which is what the anticheat
+     * expects. Manually sending C09 here caused the duplicate-slot flag.
      */
     private static void setSlot(Minecraft mc, int slot) {
         if (slot < 0 || slot >= HOTBAR_SIZE) return;
         if (mc.player.inventory.selectedSlot == slot) return;
         mc.player.inventory.selectedSlot = slot;
-        ClientPlayNetworkHandler handler = mc.getNetworkHandler();
-        if (handler != null) {
-            handler.sendPacket(new SelectSlotC2SPacket(slot));
-        }
     }
 
     // ---- Helpers -------------------------------------------------------------
@@ -609,7 +610,6 @@ public final class AutoEditHandler {
         float targetPitch = returning ? AimMath.clampPitch(player.pitch) : aimPitch;
         float grid = AimMath.sensitivityGrid(mc.options.mouseSensitivity);
 
-        // Ease out near the target so the rotation decelerates instead of moving at constant speed.
         float distance = AimMath.angularDistance(cmdYaw, cmdPitch, targetYaw, targetPitch);
         float maxStep = Math.min(flickSpeed, distance * 0.5f + 2.0f);
 
@@ -623,10 +623,8 @@ public final class AutoEditHandler {
 
     private static void abort(Minecraft mc) {
         LocalClientPlayerEntity player = mc.player;
-        if (player != null && state != State.IDLE) {
-            if (swordSlot >= 0) {
-                setSlot(mc, swordSlot);
-            }
+        if (player != null && state != State.IDLE && swordSlot >= 0) {
+            setSlot(mc, swordSlot);
         }
 
         targetPos = null;
