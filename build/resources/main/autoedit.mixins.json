@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.jsse.autoedit.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "MinecraftClientMixin",
+    "ClientPlayerInteractionManagerMixin",
+    "ClientPlayNetworkHandlerMixin",
+    "LivingEntityMixin",
+    "ChatCommandMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
